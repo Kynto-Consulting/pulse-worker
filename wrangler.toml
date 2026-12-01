@@ -13,7 +13,17 @@ class_name = "PulseBroker"
 tag = "v1"
 new_classes = ["PulseBroker"]
 
-# Env vars (Override PULSE_SECRET in Cloudflare Dashboard for prod)
+# Non-secret configuration. Secrets are NOT stored here:
+#   production: npx wrangler secret put PULSE_SECRET ; npx wrangler secret put PULSE_BROADCAST_SECRET
+#   local dev:  copy .dev.vars.example to .dev.vars (git-ignored)
+# The worker answers 503 until both secrets are set (>= 32 chars, different from each other).
 [vars]
-PULSE_SECRET = "super-secret-dev-key"
-PULSE_BROADCAST_SECRET = "change-me-in-dashboard"
+# Comma-separated list of exact browser origins allowed to open /ws (no wildcards).
+# Empty = every request that carries an Origin header is rejected.
+ALLOWED_ORIGINS = ""
+# Set to "false" once all clients send the token via Sec-WebSocket-Protocol.
+ALLOW_QUERY_TOKEN = "true"
+PULSE_MAX_TICKET_TTL_SECS = "3600"
+PULSE_MAX_MESSAGE_BYTES = "65536"
+PULSE_MAX_MESSAGES_PER_SEC = "20"
+PULSE_MAX_CONNECTIONS_PER_ROOM = "200"

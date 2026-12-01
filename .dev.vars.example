@@ -1,0 +1,7 @@
+# Copy to .dev.vars (git-ignored) for `wrangler dev`. Generate each value with:
+#   openssl rand -base64 48
+# Both must be >= 32 characters and different from each other.
+PULSE_SECRET=
+PULSE_BROADCAST_SECRET=
+# Local browser origins for development (exact match, comma-separated):
+ALLOWED_ORIGINS=http://localhost:3000

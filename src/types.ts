@@ -8,6 +8,9 @@ export interface PulseMetadata {
   [key: string]: unknown;
 }
 
+/** `read`: receive room messages. `write`: publish to the room. */
+export type PulseScope = 'read' | 'write';
+
 export interface PulseTokenPayload {
   roomId: string;
   userId: string;
@@ -19,6 +22,7 @@ export interface PulseTokenPayload {
 export interface SessionData {
   roomId: string;
   userId: string;
+  scopes: PulseScope[];
   features: PulseFeatureFlags;
   metadata?: PulseMetadata;
 }

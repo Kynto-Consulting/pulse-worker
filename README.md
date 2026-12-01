@@ -70,75 +70,100 @@ In short:
 
 ### `GET /health`
 
-Returns:
-
-```json
-{
-  "ok": true,
-  "service": "pulse-worker"
-}
-```
+Returns `{"ok": true, "service": "pulse-worker"}`. Returns `503` while required secrets are missing (see Security).
 
 ### `GET /info`
 
-Returns worker capabilities and auth modes.
+Returns worker capabilities, accepted auth modes, the WebSocket subprotocol and the active limits.
 
-### `GET /ws?token=...`
+### `GET /ws`
 
-Performs WebSocket upgrade after JWT validation.
+Performs the WebSocket upgrade after checking, in this order: `Origin`, ticket (signature, expiry, lifetime), claims and scopes.
+Failures return plain HTTP errors: `403` origin / no usable scopes, `401` ticket, `400` malformed subprotocol offer, `429` room full, `503` misconfigured.
 
-Also supported:
+Three ways to present the ticket (first match wins):
 
-```http
-Authorization: Bearer <token>
-```
+1. **Subprotocol (recommended for browsers; keeps the token out of URLs and logs):**
+   `new WebSocket(url, ['pulse.v1', 'pulse.token.' + ticket])`. The worker answers with `Sec-WebSocket-Protocol: pulse.v1`.
+   `pulse.v1` must be offered next to the token entry.
+2. `Authorization: Bearer <ticket>` (non-browser clients).
+3. `?token=<ticket>` (legacy, kept for compatibility with `@arubiku/pulse-lib`). Query strings can end up in proxy and access logs. This worker never logs
+   them and does not forward them to the Durable Object, but intermediaries might. Disable it with `ALLOW_QUERY_TOKEN = "false"` once your clients
+   use the subprotocol.
 
-## Token contract
+### `POST /broadcast`
 
-Minimum payload:
+Server-to-room publish. Header `Authorization: Bearer <PULSE_BROADCAST_SECRET>` (compared in constant time), body `{"roomId","event","payload"}`,
+at most `PULSE_MAX_MESSAGE_BYTES`. Delivered to every socket in the room that holds the `read` scope.
 
-```json
-{
-  "roomId": "board-123",
-  "userId": "user-42"
-}
-```
+## Security model
 
-Extended payload:
+Clients are never authoritative. Anything a client with the `write` scope sends is relayed as-is, so consumers must treat room messages as
+hints (for example "refresh") and fetch real state from their own backend.
+
+### Secrets (no defaults)
+
+`PULSE_SECRET` (signs/verifies tickets) and `PULSE_BROADCAST_SECRET` (authorizes `/broadcast`) are **not** in `wrangler.toml`.
+Each must be at least 32 characters, different from the other and not a placeholder. If one is missing or weak, every route answers `503` with the
+names of the problems (never the values).
+
+### Ticket contract (JWT, HS256)
+
+Your backend signs the ticket with `PULSE_SECRET`. Required: `exp`. Optional but recommended: `iat`.
 
 ```json
 {
   "roomId": "board-123",
   "userId": "user-42",
-  "features": {
-    "presence": true,
-    "presenceSync": true,
-    "selfEcho": false
-  },
-  "metadata": {
-    "name": "Jane",
-    "role": "editor"
-  },
-  "scopes": ["read", "write"]
+  "scopes": ["read", "write"],
+  "features": { "presence": true, "presenceSync": true, "selfEcho": false },
+  "metadata": { "name": "Jane" },
+  "exp": 1712189700
 }
 ```
 
-Current behavior:
+- Algorithm must be `HS256`. Other algorithms (including `none`) are rejected.
+- `exp` is mandatory; `exp - iat` and `exp - now` must not exceed `PULSE_MAX_TICKET_TTL_SECS` (default 3600). Use minutes, not hours.
+- `roomId` / `userId`: 1-128 chars from `A-Z a-z 0-9 _ . : -`. The socket joins **only** the room in the ticket.
+- `scopes`: `read` (receive room messages and presence) and `write` (publish). A ticket without `scopes` is **read-only**. Unknown scopes are ignored;
+  a ticket with no usable scope is rejected (`403`). Read-only sockets that send a message get `{"type":"error","code":"FORBIDDEN"}`.
+- `features`: booleans `presence`, `presenceSync`, `selfEcho`. `metadata`: JSON object, at most 1024 bytes.
 
-- `presence: false`
-  No join/leave events for that connection.
+#### Relation to CML `cmlt1` tickets
 
-- `presenceSync: true`
-  Sends a room presence snapshot immediately after connect.
+CML's `cmlt1` tickets (Ed25519, payload `{v, eid, uuid, iat, exp, jti}`) prove admission to a Minecraft server event and are verified offline by a
+server plugin. Pulse does **not** accept them: they carry no room/scope claims and verification would need a key-set fetch. The intended contract
+is that the CML API, after authenticating the user, signs a **separate** short-lived Pulse JWT (`roomId` = event id, `userId` = CML user id,
+`scopes: ["read"]` for players), and publishes queue changes through `/broadcast`. The endpoint that issues Pulse tickets lives in the CML API and is not part of this repo.
 
-- `selfEcho: true`
-  Broadcasts messages back to the sender too.
+### Origin allowlist
 
-- `metadata`
-  Included in presence payloads.
+`ALLOWED_ORIGINS` is a comma-separated list of exact origins (for example `https://app.example.com,http://localhost:3000`). There are no wildcards
+(`*` is ignored) and the default is empty, which rejects every request that carries an `Origin` header. Requests with no `Origin` header (native
+clients, servers) are allowed: the header only protects against hostile web pages, and the ticket is still required.
 
-- `scopes`
-  Accepted in the token and available for future auth extensions.
+### Limits
+
+| Variable | Default | Effect |
+|---|---|---|
+| `PULSE_MAX_MESSAGE_BYTES` | 65536 | Larger messages: error message then close `1009`. Also caps `/broadcast` bodies (`413`). |
+| `PULSE_MAX_MESSAGES_PER_SEC` | 20 | Per connection token bucket (burst = value). Exceeded: close `1008`. Heartbeats count. |
+| `PULSE_MAX_CONNECTIONS_PER_ROOM` | 200 | Extra connections get HTTP `429` with `Retry-After`. |
+| `PULSE_MAX_TICKET_TTL_SECS` | 3600 | Maximum ticket lifetime. |
+| `ALLOW_QUERY_TOKEN` | `true` | `false` disables `?token=`. |
+
+Close codes used: `1008` rate limit, `1009` message too large, `1011` internal/misconfigured. Rate-limit state lives in memory of the room
+Durable Object, so it resets if the object is evicted.
+
+### Breaking changes from earlier versions
+
+- Secrets must be supplied; the old `wrangler.toml` values are rejected on purpose.
+- Tickets must carry `exp`.
+- Tickets without `scopes` become read-only. Add `scopes: ["read","write"]` to tickets that must publish
+  (with `@arubiku/pulse-lib`, pass `scopes`).
+- Browser connections need their origin in `ALLOWED_ORIGINS`.
+- A default message size cap (64 KiB) and rate limit now apply.
+
 
 ## Worker events
 
@@ -226,7 +251,7 @@ This helps clients detect dead sockets without broadcasting heartbeat traffic to
 
 ### Message too large
 
-If `PULSE_MAX_MESSAGE_BYTES` is configured and the client exceeds it:
+If the client exceeds `PULSE_MAX_MESSAGE_BYTES` (the socket is then closed with code 1009):
 
 ```json
 {
@@ -236,6 +261,7 @@ If `PULSE_MAX_MESSAGE_BYTES` is configured and the client exceeds it:
 }
 ```
 
+
 ## Quick start
 
 ### 1. Clone and install
@@ -244,92 +270,40 @@ If `PULSE_MAX_MESSAGE_BYTES` is configured and the client exceeds it:
 npm install
 ```
 
-### 2. Login to Cloudflare
+### 2. Local secrets
+
+```bash
+cp .dev.vars.example .dev.vars        # .dev.vars is git-ignored
+# put two different values of at least 32 chars, e.g. from:  openssl rand -base64 48
+npm run dev                            # http://127.0.0.1:8787
+```
+
+### 3. Run the tests and checks
+
+```bash
+npm test
+npm run typecheck
+npx wrangler deploy --dry-run          # builds only, deploys nothing
+```
+
+### 4. Deploy (production)
 
 ```bash
 npx wrangler login
-```
-
-### 3. Configure the worker name
-
-Edit [wrangler.toml](wrangler.toml):
-
-```toml
-name = "your-pulse-worker"
-```
-
-### 4. Configure the shared secret
-
-For real deployments, set it as a Wrangler secret:
-
-```bash
-npx wrangler secret put PULSE_SECRET
-```
-
-### 5. Run locally
-
-```bash
-npm run dev
-```
-
-Usually available at:
-
-```text
-http://127.0.0.1:8787
-```
-
-### 6. Smoke check the HTTP routes
-
-```bash
-curl http://127.0.0.1:8787/health
-curl http://127.0.0.1:8787/info
-```
-
-### 7. Deploy
-
-```bash
+npx wrangler secret put PULSE_SECRET            # paste a fresh random value (>= 32 chars)
+npx wrangler secret put PULSE_BROADCAST_SECRET  # a different fresh random value
+# edit [vars] in wrangler.toml: ALLOWED_ORIGINS, limits
 npm run deploy
+curl https://<your-worker>.workers.dev/health   # {"ok":true,...}; 503 means a secret is missing
 ```
 
-## Environment setup
+Rotate secrets by running `wrangler secret put` again (tickets signed with the old `PULSE_SECRET` stop working).
 
-### Local dev
+## Environments
 
-You can keep the placeholder `PULSE_SECRET` in [wrangler.toml](wrangler.toml) only for local development.
+For staging use `[env.staging]` in `wrangler.toml` with its own name, its own secrets (`wrangler secret put NAME --env staging`) and its own
+`ALLOWED_ORIGINS`. Note that `[vars]` is not inherited by named environments in Wrangler; repeat the vars you need.
 
-Optional variable:
-
-```toml
-[vars]
-PULSE_MAX_MESSAGE_BYTES = "65536"
-```
-
-### Staging
-
-Recommended staging shape:
-
-- different worker name
-- different `PULSE_SECRET`
-- optional stricter `PULSE_MAX_MESSAGE_BYTES`
-- separate frontend config pointing at staging URL
-
-Example approach:
-
-```toml
-[env.staging]
-name = "pulse-worker-staging"
-```
-
-Then set secrets for that environment with Wrangler.
-
-### Production
-
-Recommended production shape:
-
-- production-only `PULSE_SECRET`
-- custom domain or workers.dev URL pinned in your app config
-- observability through your own logs/analytics hooks
-- explicit size limits if your client payloads can grow unexpectedly
 
 ## Example backend ticket generation
 
@@ -342,7 +316,8 @@ const token = await generatePulseTicket({
   roomId: 'board-123',
   userId: 'user-42',
   secret: process.env.PULSE_SECRET!,
-  expiresIn: '15m',
+  expiresIn: '5m',            // exp is mandatory; keep it short
+  scopes: ['read', 'write'],  // omit for a read-only ticket
   features: {
     presence: true,
     presenceSync: true,
@@ -360,7 +335,8 @@ const token = await generatePulseTicket({
 ### Native browser WebSocket
 
 ```ts
-const ws = new WebSocket(`wss://your-worker.workers.dev/ws?token=${token}`);
+// The token travels in the subprotocol header, not in the URL.
+const ws = new WebSocket('wss://your-worker.workers.dev/ws', ['pulse.v1', `pulse.token.${token}`]);
 
 ws.onmessage = (event) => {
   console.log(JSON.parse(event.data));
@@ -414,7 +390,7 @@ Common customizations:
 
 ### `Invalid ticket`
 
-The signing secret in your backend does not match `PULSE_SECRET` in the worker.
+The signing secret in your backend does not match `PULSE_SECRET` in the worker, the ticket has no `exp`, it is not HS256, or its lifetime exceeds `PULSE_MAX_TICKET_TTL_SECS`.
 
 ### `Expected Upgrade: websocket`
 
@@ -434,7 +410,7 @@ This is the default behavior. Enable `features.selfEcho = true` if you want mess
 
 ### Payload rejected as too large
 
-Increase `PULSE_MAX_MESSAGE_BYTES` or send smaller deltas instead of large documents.
+Increase `PULSE_MAX_MESSAGE_BYTES` (default 65536) or send smaller deltas instead of large documents.
 
 ### Local dev works but prod fails
 
@@ -448,17 +424,19 @@ Check these first:
 ## Development checks
 
 ```bash
+npm test
 npm run typecheck
 ```
 
 ## Deploy checklist
 
 1. rename the worker in [wrangler.toml](wrangler.toml)
-2. set `PULSE_SECRET`
-3. optionally set `PULSE_MAX_MESSAGE_BYTES`
-4. deploy with `npm run deploy`
-5. generate tickets from your backend
-6. connect clients to `/ws`
+2. `wrangler secret put PULSE_SECRET` and `PULSE_BROADCAST_SECRET` (distinct, >= 32 chars)
+3. set `ALLOWED_ORIGINS` and review the limits in `[vars]`
+4. `npx wrangler deploy --dry-run`, then `npm run deploy`
+5. check `/health` returns `ok: true`
+6. sign short-lived tickets (with `exp` and `scopes`) from your backend
+7. connect clients to `/ws` using the subprotocol
 
 ## License
 
